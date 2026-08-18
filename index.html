@@ -40,6 +40,7 @@
   .cam .off{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#ddd;font-size:14px;background:#1a1a1a}
   .cam .off small{color:#999;font-size:12px}
   .cam.on .off{display:none}
+  .cam .shot{position:absolute;right:10px;top:10px;font-size:13px;padding:8px 12px;border-radius:8px;background:rgba(255,255,255,.92);color:var(--ink);border:0}
 
   .row{display:flex;gap:8px;margin-top:10px}
   input[type=text]{flex:1;font:inherit;font-size:16px;padding:12px 14px;border:1.5px solid var(--rule);border-radius:10px;background:var(--card);color:var(--ink);letter-spacing:.06em}
@@ -105,6 +106,7 @@
     <div class="cam" id="cam">
       <video id="video" playsinline muted></video>
       <div class="guide"><div></div><span>裏表紙の上段バーコード（978〜）を枠に合わせる</span></div>
+      <button id="shotBtn" class="shot" style="display:none">撮影して読む</button>
       <div class="off">
         <button id="startBtn">カメラを起動する</button>
         <small>カメラが使えないときは下の欄にISBNを入力</small>
@@ -139,7 +141,7 @@
     </div>
   </section>
 
-  <footer>書誌データ：openBD ／ Google Books</footer>
+  <footer>書誌データ：openBD ／ 国立国会図書館サーチ ／ Google Books</footer>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -164,7 +166,8 @@
     catch{ const ta=document.createElement('textarea'); ta.value=text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('コピーしました'); }
   }
   function normIsbn(s){
-    s = (s||'').replace(/[^0-9Xx]/g,'').toUpperCase();
+    s = (s||'').replace(/[０-９]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xFEE0)).replace(/[ＸｘXx]/g,'X');
+    s = s.replace(/[^0-9X]/g,'');
     if(s.length===13 && /^97[89]\d{10}$/.test(s)) return s;
     if(s.length===10){ // ISBN10 -> 13
       const core='978'+s.slice(0,9); let sum=0;
@@ -180,25 +183,51 @@
     if(inner) s+='（'+inner+'）'; return s;
   }
   function yearOf(s){ const m=(s||'').match(/(\d{4})/); return m?m[1]:''; }
+  // 著者名の整形：「山田太郎／著」「夏目,漱石,1867-1916」「石坂 陽」→「山田太郎」「夏目漱石」「石坂陽」
+  function cleanAuthor(a){
+    a=String(a).replace(/／.*$/,'');
+    const parts=a.split(',').map(p=>p.trim()).filter(p=>p&&!/^\d{4}[-‐]?(\d{4})?\.?$/.test(p));
+    a=parts.join(' ').replace(/\s+/g,' ').trim();
+    return a.replace(/([぀-ヿ㐀-鿿])\s+(?=[぀-ヿ㐀-鿿])/g,'$1');
+  }
 
   // ---------- lookup ----------
   async function fetchOpenBD(isbn){
-    const r=await fetch('https://api.openbd.jp/v1/get?isbn='+isbn); const j=await r.json();
+    const r=await fetch('https://api.openbd.jp/v1/get?isbn='+isbn);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const j=await r.json();
     const d=j&&j[0]; if(!d) return null;
     const s=d.summary||{};
-    // author: openBD summary.author is like "山田太郎／著 鈴木花子／訳"
-    let author=(s.author||'').split(/\s+/).map(a=>a.replace(/／.*$/,'')).filter(Boolean).join('・');
+    // author: openBD summary.author is like "山田太郎／著 鈴木花子／訳" or "夏目,漱石,1867-1916"
+    let author=(s.author||'').split(/\s+/).map(cleanAuthor).filter(Boolean).join('・');
     // try onix for structured contributors if summary is empty
     if(!author && d.onix){
-      try{ author=(d.onix.DescriptiveDetail.Contributor||[]).map(c=>c.PersonName?.content||'').filter(Boolean).join('・'); }catch{}
+      try{ author=(d.onix.DescriptiveDetail.Contributor||[]).map(c=>cleanAuthor(c.PersonName?.content||'')).filter(Boolean).join('・'); }catch{}
     }
     let year=yearOf(s.pubdate);
     if(!year && d.onix){ try{ year=yearOf(d.onix.PublishingDetail.PublishingDate[0].Date); }catch{} }
     if(!s.title) return null;
     return {isbn, title:s.title.trim(), author, publisher:(s.publisher||'').trim(), year, src:'openBD'};
   }
+  // NDLサーチ SRU API（CORS対応・キー不要）。新刊にも強い
+  async function fetchNDL(isbn){
+    const q=encodeURIComponent('isbn='+isbn);
+    const r=await fetch('https://ndlsearch.ndl.go.jp/api/sru?operation=searchRetrieve&recordPacking=xml&recordSchema=dcndl&maximumRecords=1&query='+q);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const doc=new DOMParser().parseFromString(await r.text(),'text/xml');
+    const DCT='http://purl.org/dc/terms/', FOAF='http://xmlns.com/foaf/0.1/', DCNDL='http://ndl.go.jp/dcndl/terms/';
+    const bib=doc.getElementsByTagNameNS(DCNDL,'BibResource')[0]; if(!bib) return null;
+    const t=bib.getElementsByTagNameNS(DCT,'title')[0]; if(!t||!t.textContent.trim()) return null;
+    const author=Array.from(bib.getElementsByTagNameNS(DCT,'creator')).map(c=>{const n=c.getElementsByTagNameNS(FOAF,'name')[0];return n?cleanAuthor(n.textContent):'';}).filter(Boolean).join('・');
+    const pubEl=bib.getElementsByTagNameNS(DCT,'publisher')[0];
+    let publisher=''; if(pubEl){ const n=pubEl.getElementsByTagNameNS(FOAF,'name')[0]; publisher=n?n.textContent.trim():''; }
+    const issued=bib.getElementsByTagNameNS(DCT,'issued')[0];
+    return {isbn, title:t.textContent.trim(), author, publisher, year:yearOf(issued&&issued.textContent), src:'NDLサーチ'};
+  }
   async function fetchGoogle(isbn){
-    const r=await fetch('https://www.googleapis.com/books/v1/volumes?q=isbn:'+isbn); const j=await r.json();
+    const r=await fetch('https://www.googleapis.com/books/v1/volumes?q=isbn:'+isbn);
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const j=await r.json();
     const v=j.items&&j.items[0]&&j.items[0].volumeInfo; if(!v) return null;
     return {isbn, title:(v.title||'')+(v.subtitle?' '+v.subtitle:''), author:(v.authors||[]).join('・'), publisher:v.publisher||'', year:yearOf(v.publishedDate), src:'Google Books'};
   }
@@ -206,10 +235,15 @@
     const isbn=normIsbn(raw);
     if(!isbn){ status('ISBNの形式ではありません（978/979で始まる13桁）', true); return; }
     status('検索中… '+isbn);
-    let b=null;
-    try{ b=await fetchOpenBD(isbn); }catch(e){}
-    if(!b){ try{ b=await fetchGoogle(isbn); }catch(e){} }
-    if(!b){ status('見つかりませんでした：'+isbn, true); showEmpty('この本は見つかりませんでした（'+isbn+'）'); return; }
+    let b=null; const errs=[];
+    try{ b=await fetchOpenBD(isbn); }catch(e){ errs.push('openBD'); }
+    if(!b){ try{ b=await fetchNDL(isbn); }catch(e){ errs.push('NDLサーチ'); } }
+    if(!b){ try{ b=await fetchGoogle(isbn); }catch(e){ errs.push('Google Books'); } }
+    if(!b){
+      let msg='見つかりませんでした：'+isbn;
+      if(errs.length) msg+='（'+errs.join('・')+'は接続エラー。電波状況を確認してください）';
+      status(msg, true); showEmpty('この本は見つかりませんでした（'+isbn+'）'); return;
+    }
     status('取得元：'+b.src);
     show(b);
     if(!history.some(h=>h.isbn===b.isbn)){ history.unshift(b); save(); renderHist(); }
@@ -250,28 +284,69 @@
   $('isbnInput').addEventListener('keydown',e=>{ if(e.key==='Enter') lookup(e.target.value); });
 
   // ---------- camera ----------
+  const video=$('video'); let stream=null, detector=null, loopId=null;
+  const isIsbn = c => /^97[89]\d{10}$/.test(c);
+  function onCode(code){
+    const now=Date.now();
+    if(!isIsbn(code)) return;                        // 下段(192〜)は無視
+    if(code===lastCode && now-lastAt<4000) return;   // 同一連続読取を抑制
+    lastCode=code; lastAt=now; $('isbnInput').value=code; lookup(code);
+  }
   $('startBtn').onclick=startCam;
   async function startCam(){
-    if(!window.ZXing){ status('読み取りライブラリを読み込めませんでした（通信を確認）', true); return; }
     if(!navigator.mediaDevices?.getUserMedia){ status('この環境ではカメラが使えません。ISBNを手入力してください。', true); return; }
     try{
-      const hints=new Map(); hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13]);
-      hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
-      reader=new ZXing.BrowserMultiFormatReader(hints, 300);
-      $('cam').classList.add('on'); scanning=true; status('バーコードを枠に合わせてください');
-      await reader.decodeFromConstraints({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}}, $('video'), (res)=>{
-        if(!res||!scanning) return;
-        const code=res.getText(); const now=Date.now();
-        if(!/^97[89]\d{10}$/.test(code)) return;         // 下段(192〜)は無視
-        if(code===lastCode && now-lastAt<4000) return;      // 同一連続読取を抑制
-        lastCode=code; lastAt=now; $('isbnInput').value=code; lookup(code);
-      });
+      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},focusMode:'continuous'},audio:false});
+      video.srcObject=stream; await video.play();
+      $('cam').classList.add('on'); $('shotBtn').style.display='block'; scanning=true;
+      // 1) 端末内蔵の読取API（Android Chrome等）を優先
+      if('BarcodeDetector' in window){
+        try{
+          const fmts=await BarcodeDetector.getSupportedFormats();
+          if(fmts.includes('ean_13')){ detector=new BarcodeDetector({formats:['ean_13']}); status('読取準備OK（内蔵）：枠に合わせてください'); loopDetect(); return; }
+        }catch{}
+      }
+      // 2) ZXing で連続読取
+      if(!window.ZXing){ status('読取ライブラリが読み込めません。「撮影して読む」か手入力をお試しください', true); return; }
+      const hints=new Map(); hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13]); hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
+      reader=new ZXing.BrowserMultiFormatReader(hints, 250);
+      status('読取準備OK（ZXing）：枠に合わせてください');
+      reader.decodeFromStream(stream, video, (res)=>{ if(res&&scanning) onCode(res.getText()); });
     }catch(e){
       $('cam').classList.remove('on');
-      status('カメラを起動できませんでした（https接続とカメラ許可を確認）', true);
+      status('カメラを起動できませんでした（https接続とカメラ許可を確認）: '+(e&&e.name||''), true);
     }
   }
-  document.addEventListener('visibilitychange',()=>{ if(document.hidden&&reader){ reader.reset(); $('cam').classList.remove('on'); reader=null; scanning=false; } });
+  async function loopDetect(){
+    if(!scanning||!detector) return;
+    try{
+      if(video.readyState>=2){
+        const codes=await detector.detect(video);
+        for(const c of codes){ onCode(c.rawValue); }
+      }
+    }catch(e){}
+    loopId=setTimeout(loopDetect, 200);
+  }
+  // 静止画を撮って高解像度で判定（ピントが甘い端末向け）
+  $('shotBtn').onclick=async()=>{
+    if(!stream) return;
+    status('判定中…');
+    const cv=document.createElement('canvas'); cv.width=video.videoWidth; cv.height=video.videoHeight;
+    cv.getContext('2d').drawImage(video,0,0);
+    let found=null;
+    if(detector){ try{ const cs=await detector.detect(cv); found=(cs.map(c=>c.rawValue).find(isIsbn)); }catch{} }
+    if(!found && window.ZXing){
+      try{
+        const hints=new Map(); hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13]); hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
+        const r=new ZXing.BrowserMultiFormatReader(hints);
+        const img=new Image(); img.src=cv.toDataURL('image/png'); await img.decode();
+        const res=await r.decodeFromImageElement(img); if(isIsbn(res.getText())) found=res.getText();
+      }catch{}
+    }
+    if(found){ lastCode=''; onCode(found); } else status('バーコードを判定できませんでした。近づける／明るくして再撮影してください', true);
+  };
+  function stopCam(){ scanning=false; clearTimeout(loopId); if(reader){reader.reset();reader=null;} if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;} $('cam').classList.remove('on'); $('shotBtn').style.display='none'; }
+  document.addEventListener('visibilitychange',()=>{ if(document.hidden) stopCam(); });
 
   renderHist();
 })();
