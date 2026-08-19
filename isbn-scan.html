@@ -45,6 +45,9 @@
   .row{display:flex;gap:8px;margin-top:10px}
   input[type=text]{flex:1;font:inherit;font-size:16px;padding:12px 14px;border:1.5px solid var(--rule);border-radius:10px;background:var(--card);color:var(--ink);letter-spacing:.06em}
   input[type=text]:focus{outline:2px solid var(--ink);outline-offset:1px;border-color:var(--ink)}
+  select{flex:1;font:inherit;font-size:14px;padding:10px 12px;border:1.5px solid var(--rule);border-radius:10px;background:var(--card);color:var(--ink)}
+  select:focus{outline:2px solid var(--ink);outline-offset:1px;border-color:var(--ink)}
+  input[type=range]{flex:1;accent-color:var(--ink)}
   button{font:inherit;font-weight:500;font-size:15px;padding:12px 16px;border-radius:10px;border:1.5px solid var(--ink);background:var(--ink);color:#fff;cursor:pointer;white-space:nowrap;transition:transform .06s}
   button:active{transform:scale(.97)}
   button.ghost{background:transparent;color:var(--ink)}
@@ -105,12 +108,19 @@
     <p class="label">読み取り</p>
     <div class="cam" id="cam">
       <video id="video" playsinline muted></video>
-      <div class="guide"><div></div><span>裏表紙の上段バーコード（978〜）を枠に合わせる</span></div>
+      <div class="guide"><div></div><span>バーコード（978〜）を枠へ。ぼやける時は本を少し離す</span></div>
       <button id="shotBtn" class="shot" style="display:none">撮影して読む</button>
       <div class="off">
         <button id="startBtn">カメラを起動する</button>
         <small>カメラが使えないときは下の欄にISBNを入力</small>
       </div>
+    </div>
+    <div class="row" id="camRow" style="display:none">
+      <select id="camSel" aria-label="カメラを選択"></select>
+    </div>
+    <div class="row" id="zoomRow" style="display:none;align-items:center">
+      <span style="font-size:12px;color:var(--ink-soft);letter-spacing:.08em;white-space:nowrap">ズーム</span>
+      <input type="range" id="zoom" aria-label="ズーム">
     </div>
     <div class="row">
       <input type="text" id="isbnInput" inputmode="numeric" placeholder="ISBN（例：9784000000000）" autocomplete="off">
@@ -152,7 +162,7 @@
   const KEY = 'isbn-scan-history-v1';
   let history = load();
   let current = null;
-  let reader = null, scanning = false, lastCode = '', lastAt = 0;
+  let scanning = false, lastCode = '', lastAt = 0;
 
   // ---------- storage ----------
   function load(){ try{ return JSON.parse(localStorage.getItem(KEY)) || []; }catch{ return []; } }
@@ -284,7 +294,8 @@
   $('isbnInput').addEventListener('keydown',e=>{ if(e.key==='Enter') lookup(e.target.value); });
 
   // ---------- camera ----------
-  const video=$('video'); let stream=null, detector=null, loopId=null;
+  const video=$('video'); let stream=null, track=null, detector=null, loopId=null, mfReader=null;
+  const CAMKEY='isbn-scan-camera-v1';
   const isIsbn = c => /^97[89]\d{10}$/.test(c);
   function onCode(code){
     const now=Date.now();
@@ -292,26 +303,65 @@
     if(code===lastCode && now-lastAt<4000) return;   // 同一連続読取を抑制
     lastCode=code; lastAt=now; $('isbnInput').value=code; lookup(code);
   }
-  $('startBtn').onclick=startCam;
-  async function startCam(){
-    if(!navigator.mediaDevices?.getUserMedia){ status('この環境ではカメラが使えません。ISBNを手入力してください。', true); return; }
+
+  // --- ZXing低レベルデコード（canvas直接） ---
+  function getMfReader(){
+    if(mfReader) return mfReader;
+    const hints=new Map();
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13]);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
+    mfReader=new ZXing.MultiFormatReader(); mfReader.setHints(hints);
+    return mfReader;
+  }
+  function decodeCanvas(cv){
     try{
-      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},focusMode:'continuous'},audio:false});
+      const src=new ZXing.HTMLCanvasElementLuminanceSource(cv);
+      const bmp=new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(src));
+      return getMfReader().decode(bmp).getText();
+    }catch(e){ return null; }
+    finally{ if(mfReader) mfReader.reset(); }
+  }
+  function grabCanvas(sx,sy,sw,sh,scale){
+    const cv=document.createElement('canvas');
+    cv.width=Math.round(sw*scale); cv.height=Math.round(sh*scale);
+    const g=cv.getContext('2d',{willReadFrequently:true});
+    g.drawImage(video,sx,sy,sw,sh,0,0,cv.width,cv.height);
+    return cv;
+  }
+  // ガイド枠（中央78%×34%）を切り出して拡大→ダメなら全体、の2段判定
+  function tryDecodeFrame(){
+    if(!window.ZXing) return null;
+    const vw=video.videoWidth, vh=video.videoHeight;
+    if(!vw||!vh) return null;
+    const sw=vw*0.78, sh=vh*0.34, sx=(vw-sw)/2, sy=(vh-sh)/2;
+    const scale=Math.min(3, Math.max(1, 480/sh));
+    return decodeCanvas(grabCanvas(sx,sy,sw,sh,scale)) || decodeCanvas(grabCanvas(0,0,vw,vh,1));
+  }
+
+  $('startBtn').onclick=()=>startCam(localStorage.getItem(CAMKEY)||undefined, true);
+  async function startCam(deviceId, fromSaved=false){
+    if(!navigator.mediaDevices?.getUserMedia){ status('この環境ではカメラが使えません。ISBNを手入力してください。', true); return; }
+    stopCam();
+    try{
+      const vc={width:{ideal:1920},height:{ideal:1080}};
+      if(deviceId){ vc.deviceId=fromSaved?{ideal:deviceId}:{exact:deviceId}; }
+      else vc.facingMode={ideal:'environment'};
+      stream=await navigator.mediaDevices.getUserMedia({video:vc,audio:false});
+      track=stream.getVideoTracks()[0];
       video.srcObject=stream; await video.play();
       $('cam').classList.add('on'); $('shotBtn').style.display='block'; scanning=true;
+      setupCameraSelect(); setupZoom();
       // 1) 端末内蔵の読取API（Android Chrome等）を優先
+      detector=null;
       if('BarcodeDetector' in window){
         try{
           const fmts=await BarcodeDetector.getSupportedFormats();
-          if(fmts.includes('ean_13')){ detector=new BarcodeDetector({formats:['ean_13']}); status('読取準備OK（内蔵）：枠に合わせてください'); loopDetect(); return; }
+          if(fmts.includes('ean_13')){ detector=new BarcodeDetector({formats:['ean_13']}); }
         }catch{}
       }
-      // 2) ZXing で連続読取
-      if(!window.ZXing){ status('読取ライブラリが読み込めません。「撮影して読む」か手入力をお試しください', true); return; }
-      const hints=new Map(); hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13]); hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
-      reader=new ZXing.BrowserMultiFormatReader(hints, 250);
-      status('読取準備OK（ZXing）：枠に合わせてください');
-      reader.decodeFromStream(stream, video, (res)=>{ if(res&&scanning) onCode(res.getText()); });
+      if(detector){ status('読取準備OK（内蔵）：枠に合わせてください'); loopDetect(); }
+      else if(window.ZXing){ status('読取準備OK：枠に合わせてください'); zxingLoop(); }
+      else { status('読取ライブラリが読み込めません。「撮影して読む」か手入力をお試しください', true); }
     }catch(e){
       $('cam').classList.remove('on');
       status('カメラを起動できませんでした（https接続とカメラ許可を確認）: '+(e&&e.name||''), true);
@@ -327,25 +377,43 @@
     }catch(e){}
     loopId=setTimeout(loopDetect, 200);
   }
-  // 静止画を撮って高解像度で判定（ピントが甘い端末向け）
+  function zxingLoop(){
+    if(!scanning) return;
+    if(video.readyState>=2){ const code=tryDecodeFrame(); if(code) onCode(code); }
+    loopId=setTimeout(zxingLoop, 200);
+  }
+  // 静止画（現フレーム）を高精度判定
   $('shotBtn').onclick=async()=>{
     if(!stream) return;
     status('判定中…');
-    const cv=document.createElement('canvas'); cv.width=video.videoWidth; cv.height=video.videoHeight;
-    cv.getContext('2d').drawImage(video,0,0);
     let found=null;
-    if(detector){ try{ const cs=await detector.detect(cv); found=(cs.map(c=>c.rawValue).find(isIsbn)); }catch{} }
-    if(!found && window.ZXing){
-      try{
-        const hints=new Map(); hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13]); hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
-        const r=new ZXing.BrowserMultiFormatReader(hints);
-        const img=new Image(); img.src=cv.toDataURL('image/png'); await img.decode();
-        const res=await r.decodeFromImageElement(img); if(isIsbn(res.getText())) found=res.getText();
-      }catch{}
-    }
-    if(found){ lastCode=''; onCode(found); } else status('バーコードを判定できませんでした。近づける／明るくして再撮影してください', true);
+    if(detector){ try{ const cs=await detector.detect(video); found=cs.map(c=>c.rawValue).find(isIsbn)||null; }catch{} }
+    if(!found){ const code=tryDecodeFrame(); if(code&&isIsbn(code)) found=code; }
+    if(found){ lastCode=''; onCode(found); }
+    else status('バーコードを判定できませんでした。ピントが合う距離まで本を離し、明るくしてから再度お試しください', true);
   };
-  function stopCam(){ scanning=false; clearTimeout(loopId); if(reader){reader.reset();reader=null;} if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;} $('cam').classList.remove('on'); $('shotBtn').style.display='none'; }
+  // カメラが2台以上あるときだけ選択メニューを表示
+  async function setupCameraSelect(){
+    try{
+      const devs=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+      if(devs.length<2){ $('camRow').style.display='none'; return; }
+      const cur=(track&&track.getSettings().deviceId)||'';
+      $('camSel').innerHTML=devs.map((d,i)=>`<option value="${esc(d.deviceId)}"${d.deviceId===cur?' selected':''}>${esc(d.label||('カメラ'+(i+1)))}</option>`).join('');
+      $('camRow').style.display='flex';
+    }catch{}
+  }
+  $('camSel').onchange=e=>{ localStorage.setItem(CAMKEY,e.target.value); startCam(e.target.value); };
+  // カメラがズーム対応のときだけスライダーを表示
+  function setupZoom(){
+    const caps=(track&&track.getCapabilities)?track.getCapabilities():{};
+    if(!caps.zoom){ $('zoomRow').style.display='none'; return; }
+    const z=$('zoom');
+    z.min=caps.zoom.min; z.max=caps.zoom.max; z.step=caps.zoom.step||0.1;
+    z.value=(track.getSettings&&track.getSettings().zoom)||caps.zoom.min;
+    $('zoomRow').style.display='flex';
+  }
+  $('zoom').oninput=e=>{ if(track&&track.applyConstraints) track.applyConstraints({advanced:[{zoom:+e.target.value}]}).catch(()=>{}); };
+  function stopCam(){ scanning=false; clearTimeout(loopId); detector=null; track=null; if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;} $('cam').classList.remove('on'); $('shotBtn').style.display='none'; $('camRow').style.display='none'; $('zoomRow').style.display='none'; }
   document.addEventListener('visibilitychange',()=>{ if(document.hidden) stopCam(); });
 
   renderHist();
